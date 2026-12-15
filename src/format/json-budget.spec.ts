@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { applyJsonBudget, JSON_BUDGET_HINT, prettySize } from './json-budget';
 
 // BUG-20260925-006 acceptance 1: JSON under the budget stays valid JSON.
@@ -142,69 +142,41 @@ describe('applyJsonBudget', () => {
     );
   });
 
-  it('budgets many shrinkable siblings in roughly linear time, not quadratic (BUG-20260925-018 item 5)', () => {
-    // "6 MB in under 200 ms" failed at 245 ms under parallel CI load (Woodpecker #70): an
-    // absolute wall-clock budget is noisy under contention. Scaling is not: doubling the
-    // input at most triples the time if the shrink queue is a heap (generous slack for
-    // measurement noise); a per-step sort over the same many-siblings shape — what the heap
-    // replaced — grows closer to quadratic and blows well past 3x at this size (verified in
-    // a scratch copy with the heap reverted to a per-step sort; see the fix note). A loose
-    // absolute ceiling still catches a wholesale regression regardless of the ratio.
-    const makeWide = (groups: number) => ({
+  it('keeps top-level metadata when budgeting thousands of siblings', () => {
+    const value = {
       status: 'ok',
       nextCursor: 'c9',
       groups: Object.fromEntries(
-        Array.from({ length: groups }, (_, i) => [`g${i}`, Array.from({ length: 300 }, () => i)]),
+        Array.from({ length: 6_000 }, (_, i) => [`g${i}`, Array(300).fill(i)]),
       ),
-    });
-    const time = (groups: number): number => {
-      const value = makeWide(groups);
-      const start = performance.now();
-      const out = applyJsonBudget(value, 20_000);
-      const elapsed = performance.now() - start;
-      expect(JSON.stringify(out, null, 2).length).toBeLessThanOrEqual(20_000);
-      expect(out).toMatchObject({ status: 'ok', nextCursor: 'c9', truncated: true });
-      return elapsed;
     };
-    time(500); // warm-up: JIT-compile the budget code so time(n) is not flattered by running cold
-    const n = time(3_000);
-    const twoN = time(6_000);
-    // A floor on the linear bound: a run so fast that measurement noise alone would exceed
-    // 3x is a run too fast to prove anything by ratio, so only the absolute ceiling applies.
-    expect(twoN, `time(n)=${n}ms, time(2n)=${twoN}ms`).toBeLessThan(Math.max(3 * n, 50));
-    expect(twoN).toBeLessThan(2_000);
+    const out = applyJsonBudget(value, 20_000);
+    expect(size(out)).toBeLessThanOrEqual(20_000);
+    expect(out).toMatchObject({ status: 'ok', nextCursor: 'c9', truncated: true });
   });
 
-  it('budgets thousands of shrinkable siblings in linear time (no per-step sort)', () => {
-    // Arrays of 300 under many siblings: thousands of halving steps, each choosing among
-    // the siblings (a per-step sort took ~1 s on a shape like this). Scaling, not a wall
-    // clock, so parallel CI load cannot flake it (same reasoning as the test above).
-    const budgeted = (groups: number): { elapsed: number; kept: number } => {
-      const wide = {
-        status: 'ok',
-        groups: Object.fromEntries(
-          Array.from({ length: groups }, (_, i) => [`g${i}`, Array.from({ length: 300 }, () => i)]),
-        ),
-      };
-      const start = performance.now();
-      const out = applyJsonBudget(wide, 20_000) as {
-        status: string;
-        groups: Record<string, number[]>;
-      };
-      const elapsed = performance.now() - start;
-      expect(JSON.stringify(out, null, 2).length).toBeLessThanOrEqual(20_000);
-      expect(out.status).toBe('ok');
-      return { elapsed, kept: Object.keys(out.groups).length };
+  it.each([600, 1_200])('shrinks %i siblings without sorting at each step', (groups) => {
+    const wide = {
+      status: 'ok',
+      groups: Object.fromEntries(
+        Array.from({ length: groups }, (_, i) => [`g${i}`, Array(300).fill(i)]),
+      ),
     };
-    budgeted(100); // warm-up
-    const n = budgeted(600);
-    const twoN = budgeted(1_200);
-    expect(n.kept).toBe(600);
-    expect(twoN.kept).toBe(1_200);
-    expect(twoN.elapsed, `time(n)=${n.elapsed}ms, time(2n)=${twoN.elapsed}ms`).toBeLessThan(
-      Math.max(3 * n.elapsed, 50),
-    );
-    expect(twoN.elapsed).toBeLessThan(2_000);
+    // BUG-20260925-018 item 5: re-sorting the siblings after every shrink was quadratic.
+    // Count sorts only during budgeting so CI load and assertion internals cannot affect it.
+    const sort = vi.spyOn(Array.prototype, 'sort');
+    let out: unknown;
+    let sorts: number;
+    try {
+      out = applyJsonBudget(wide, 20_000);
+      sorts = sort.mock.calls.length;
+    } finally {
+      sort.mockRestore();
+    }
+    expect(sorts).toBeLessThanOrEqual(1);
+    expect(size(out)).toBeLessThanOrEqual(20_000);
+    expect(out).toMatchObject({ status: 'ok' });
+    expect(Object.keys((out as { groups: Record<string, number[]> }).groups)).toHaveLength(groups);
   });
 
   it('overwrites a truncated or hint key of the value itself', () => {
